@@ -167,4 +167,128 @@ mod tests {
         fs::write(&after, &bytes).unwrap();
         assert!(compare_paths(&before, &after).unwrap().identical);
     }
+
+    #[test]
+    fn reports_opaque_campaign_section_changes_without_values() {
+        let temp = tempfile::tempdir().unwrap();
+        let before = temp.path().join("before");
+        let after = temp.path().join("after");
+        fs::write(&before, wrap("<progDivA>MAP_Unknown<progDivB>alpha")).unwrap();
+        fs::write(&after, wrap("<progDivA>MAP_Unknown<progDivB>beta")).unwrap();
+
+        let diff = compare_paths(&before, &after).unwrap();
+        assert_eq!(
+            diff.changed_fields,
+            vec!["core/section/0/MAP_Unknown/item/0/opaque"]
+        );
+        assert!(!diff.representation_only_changed);
+        assert!(!format!("{diff:?}").contains("alpha"));
+        assert!(!format!("{diff:?}").contains("beta"));
+    }
+
+    #[test]
+    fn reports_unparsed_segments_in_recognized_campaign_sections() {
+        let temp = tempfile::tempdir().unwrap();
+        let before = temp.path().join("before");
+        let after = temp.path().join("after");
+        fs::write(
+            &before,
+            wrap("<progDivA>KNOWN<progDivB><mpdA>FLAG<mpdB>one<mpdA>opaque-a"),
+        )
+        .unwrap();
+        fs::write(
+            &after,
+            wrap("<progDivA>KNOWN<progDivB><mpdA>FLAG<mpdB>one<mpdA>opaque-b"),
+        )
+        .unwrap();
+
+        let diff = compare_paths(&before, &after).unwrap();
+        assert_eq!(
+            diff.changed_fields,
+            vec!["core/section/0/KNOWN/item/1/opaque"]
+        );
+        assert!(!diff.representation_only_changed);
+    }
+
+    #[test]
+    fn preserves_duplicate_campaign_fields_and_repeated_sections() {
+        let payload = concat!(
+            "<progDivA>MAP<progDivB>",
+            "<mpdA>FLAG<mpdB>first<mpdA>FLAG<mpdB>second",
+            "<progDivA>MAP<progDivB>unparsed-section"
+        );
+        let flattened = campaign::flattened(&campaign::parse_record(payload));
+
+        assert!(flattened.contains_key("section/0/MAP/item/0/field/FLAG"));
+        assert!(flattened.contains_key("section/0/MAP/item/1/field/FLAG"));
+        assert!(flattened.contains_key("section/1/MAP/item/0/opaque"));
+        assert!(
+            !flattened.values().any(|value| {
+                value == "first" || value == "second" || value == "unparsed-section"
+            })
+        );
+    }
+
+    #[test]
+    fn campaign_xml_formatting_only_changes_remain_representation_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let before = temp.path().join("before");
+        let after = temp.path().join("after");
+        let bytes = wrap("<progDivA>MAP_Unknown<progDivB>same-opaque-data");
+        let mut formatted = bytes.clone();
+        formatted.splice(0..0, b"\n  ".iter().copied());
+        fs::write(&before, bytes).unwrap();
+        fs::write(&after, formatted).unwrap();
+
+        let diff = compare_paths(&before, &after).unwrap();
+        assert!(diff.representation_only_changed);
+        assert!(diff.changed_fields.is_empty());
+    }
+
+    #[test]
+    fn reports_changes_to_shadowed_duplicate_campaign_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        let before = temp.path().join("before");
+        let after = temp.path().join("after");
+        fs::write(
+            &before,
+            wrap("<progDivA>KNOWN<progDivB><mpdA>FLAG<mpdB>old-first<mpdA>FLAG<mpdB>current"),
+        )
+        .unwrap();
+        fs::write(
+            &after,
+            wrap("<progDivA>KNOWN<progDivB><mpdA>FLAG<mpdB>new-first<mpdA>FLAG<mpdB>current"),
+        )
+        .unwrap();
+
+        let diff = compare_paths(&before, &after).unwrap();
+        assert_eq!(
+            diff.changed_fields,
+            vec!["core/section/0/KNOWN/item/0/field/FLAG"]
+        );
+        assert!(!format!("{diff:?}").contains("old-first"));
+        assert!(!format!("{diff:?}").contains("new-first"));
+        assert!(!format!("{diff:?}").contains("current"));
+    }
+
+    #[test]
+    fn reports_changes_to_known_campaign_fields_without_values() {
+        let temp = tempfile::tempdir().unwrap();
+        let before = temp.path().join("before");
+        let after = temp.path().join("after");
+        fs::write(
+            &before,
+            wrap("<progDivA>KNOWN<progDivB><mpdA>FLAG<mpdB>one"),
+        )
+        .unwrap();
+        fs::write(&after, wrap("<progDivA>KNOWN<progDivB><mpdA>FLAG<mpdB>two")).unwrap();
+
+        let diff = compare_paths(&before, &after).unwrap();
+        assert_eq!(
+            diff.changed_fields,
+            vec!["core/section/0/KNOWN/item/0/field/FLAG"]
+        );
+        assert!(!format!("{diff:?}").contains("one"));
+        assert!(!format!("{diff:?}").contains("two"));
+    }
 }

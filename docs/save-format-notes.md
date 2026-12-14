@@ -24,6 +24,8 @@ The campaign payload uses delimiters including:
 - `<mpdA>` and `<mpdB>` for miscellaneous progression fields.
 - `<svA>` and `<svB>` for save-state fields.
 
+Campaign comparisons preserve the ordered sequence of parsed fields and opaque segments, including duplicate field occurrences and repeated sections. The comparison uses SHA-256 fingerprints for equality checks and reports only section/field paths, never the stored values or opaque content.
+
 Observed miscellaneous progression sections include `CURRENTSLUGCAT`, `SHELTERLIST`, `CONDITIONALSHELTERDATA`, `SAINTSTOMACH`, `CLOAKTIMELINE`, `CAMPAIGNTIME`, `VISITED`, `INTEGERS`, `INTEGERSMMF`, `INTEGERSMSC`, and `INTEGERSWATCHER`. The CLI reports structure and field names; it does not claim every numeric flag has been mapped to a human-readable unlock.
 
 ## Expedition core

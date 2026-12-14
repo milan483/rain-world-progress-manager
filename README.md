@@ -61,6 +61,7 @@ For checksum validation, the tool locates `Assembly-CSharp.dll` in the installed
 - Backup files and manifests use restrictive permissions on Unix.
 - Backup manifests contain relative filenames, byte counts and SHA-256 hashes; they do not record absolute source paths.
 - Unknown save fields are retained by the parser and reported rather than discarded.
+- Campaign comparisons preserve ordered, duplicate, and opaque sections while reporting paths only; field and opaque values are fingerprinted rather than printed.
 - Tests use synthetic fixtures. Real save files, Steam account identifiers and machine-specific paths do not belong in this repository.
 
 ## Save-format notes
