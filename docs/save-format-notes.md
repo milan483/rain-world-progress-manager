@@ -6,7 +6,9 @@ These notes describe structures observed in Rain World files and installed asset
 
 The inspected save files use a .NET XML-serialized Hashtable with parallel `Keys` and `Values` collections. Values are strings. Some files have trailing NUL padding; readers should remove only trailing NUL bytes before UTF-8/XML parsing.
 
-A parser must reject mismatched key/value counts and duplicate keys. It should preserve unknown records and fields.
+The observed container is the NetDataContract serialization root `ArrayOfKeyValueOfanyTypeanyType` in the Microsoft Serialization/Arrays namespace, with serialized type `System.Collections.Hashtable`. Direct, unqualified members are `LoadFactor`, `Version`, `Comparer`, `HashCodeProvider`, `HashSize`, `Keys`, and `Values`. The supported form uses nil comparer/provider, typed object-array collections with declared sizes, unique serialization IDs, and namespaced `anyType` entries typed as XML Schema strings. Unsupported variants (such as references or nested entry elements), invalid roots, duplicate members/keys, empty collections and inconsistent counts are rejected. Namespace prefix spelling does not matter.
+
+Campaign/world filenames require a nonempty `save` record and valid checksums on every record. An internal `save__Backup` record may contain a valid checksum of an empty payload (observed in Expedition saves). Options require a nonempty `options` record; other options records are opaque. These are supported-schema and integrity checks, not a complete .NET deserializer or game-semantic validation.
 
 ## Campaign and world saves
 
@@ -24,7 +26,9 @@ The campaign payload uses delimiters including:
 - `<mpdA>` and `<mpdB>` for miscellaneous progression fields.
 - `<svA>` and `<svB>` for save-state fields.
 
-Campaign comparisons preserve the ordered sequence of parsed fields and opaque segments, including duplicate field occurrences and repeated sections. The comparison uses SHA-256 fingerprints for equality checks and reports only section/field paths, never the stored values or opaque content.
+Campaign parsing provides ordered comparison hints, including duplicate field occurrences, repeated sections and opaque segments. It may normalize identifiers, skip whitespace and strip checksum-like prefixes for interpretation. The exact decoded record text is the authority for comparison: a differing payload always produces a changed-record result, with redacted field hints where available or an uninterpreted difference otherwise. A changed checksum-like prefix with identical body is identified separately, without claiming the checksum is valid. Supported outer Hashtable metadata changes are also reported. Only equal decoded record contents and supported metadata can be reported as matching despite different container bytes.
+
+The comparison never prints raw stored values or unknown identifiers. Position-based paths include only known format identifiers; unknown names are replaced by placeholders.
 
 Observed miscellaneous progression sections include `CURRENTSLUGCAT`, `SHELTERLIST`, `CONDITIONALSHELTERDATA`, `SAINTSTOMACH`, `CLOAKTIMELINE`, `CAMPAIGNTIME`, `VISITED`, `INTEGERS`, `INTEGERSMMF`, `INTEGERSMSC`, and `INTEGERSWATCHER`. The CLI reports structure and field names; it does not claim every numeric flag has been mapped to a human-readable unlock.
 
@@ -32,7 +36,9 @@ Observed miscellaneous progression sections include `CURRENTSLUGCAT`, `SHELTERLI
 
 The inspected `expCore1` record contains a text payload split by `<expC>`. Scalar fields include `LEVEL`, `POINTS`, `TOTALPOINTS`, `TOTALCHALLENGES`, `TOTALHIDDENCHALLENGES`, `WINS`, `PERKLIMIT`, `SLUG`, `SLUGWINS`, `UNLOCKS`, `NEWSONGS`, `QUESTS`, and `MISSIONS`. Bracketed blocks include challenges, unlocks, passages, mission state and content.
 
-The core record observed in the installed game has no 32-character checksum prefix. This is treated as structural validation only, not cryptographic integrity verification.
+The core record observed in the installed game has no 32-character checksum prefix. Validation requires a single nonempty `core` record, signed integer `SLOT`, nonnegative integer `LEVEL`, `POINTS`, and `TOTALPOINTS`, no duplicate scalar keys, and consistent bracketed block boundaries. Unknown tokens are not interpreted as semantic validation. This is structural validation only, not cryptographic integrity verification.
+
+Expedition comparison retains the exact ordered delimiter-separated tokens, including empty tokens, repeated fields/blocks, unknown or malformed markers, and whitespace. Position-based comparison hints cannot collide with arbitrary scalar keys. Inspection's last-value/aggregate-block projections are exploratory only.
 
 ## Rain Meadow
 
@@ -40,7 +46,9 @@ The installation also uses a separate `meadow.json` configuration/progression fi
 
 ## Validation boundaries
 
+- `localoptions.txt` must actually be readable UTF-8 text; unsupported control characters fail. Unknown filenames are rejected by validation rather than assigned a weaker validation mode.
+- Inspection is explicitly labeled unverified. It never establishes a valid source for a future writer.
 - A valid checksum proves only that the payload matches its checksum under the extracted salt. It does not prove that arbitrary field combinations are semantically valid or accepted by the game.
 - The CLI is read-only except for the explicit backup command.
 - No live save writer is included in this milestone.
-- Save layouts may change across game updates or mods; unknown fields are not discarded.
+- Save layouts may change across game updates or mods; unknown record content is preserved for exact comparison, while unsupported container schemas fail closed.

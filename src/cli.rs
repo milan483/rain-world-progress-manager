@@ -46,6 +46,9 @@ enum Command {
     Backup {
         source: PathBuf,
         destination: PathBuf,
+        /// Confirm the game is closed and no process is writing to these saves.
+        #[arg(long)]
+        quiescent: bool,
     },
     /// Inspect campaign progression structure.
     Campaign {
@@ -83,11 +86,17 @@ pub fn run() -> Result<()> {
         Command::Backup {
             source,
             destination,
+            quiescent,
         } => {
+            if !quiescent {
+                bail!(
+                    "backup requires --quiescent: close Rain World and ensure Steam Cloud and other writers are idle"
+                );
+            }
             let manifest = backup::create_backup(&source, &destination)?;
             println!(
                 "Backup created: {} ({} files)",
-                destination.display(),
+                crate::output::path(&destination),
                 manifest.files.len()
             );
             for file in manifest.files {
@@ -112,17 +121,20 @@ fn inspect(steam_root: Option<&Path>) -> Result<()> {
     let found = discovery::discover(steam_root)?;
     println!("Steam roots: {}", found.steam_roots.len());
     for path in &found.steam_roots {
-        println!("  {}", path.display());
+        println!("  {}", crate::output::path(path));
     }
     println!("Steam libraries: {}", found.libraries.len());
     for path in &found.libraries {
-        println!("  {}", path.display());
+        println!("  {}", crate::output::path(path));
     }
     println!("Rain World installations: {}", found.game_directories.len());
     for path in &found.game_directories {
-        println!("  {}", path.display());
+        println!("  {}", crate::output::path(path));
         match find_assembly(path) {
-            Ok(assembly) => println!("    Assembly-CSharp.dll: {}", assembly.display()),
+            Ok(assembly) => println!(
+                "    Assembly-CSharp.dll: {}",
+                crate::output::path(&assembly)
+            ),
             Err(_) => println!("    Assembly-CSharp.dll: not found"),
         }
     }
@@ -131,7 +143,7 @@ fn inspect(steam_root: Option<&Path>) -> Result<()> {
         println!(
             "  {} — {}",
             location.label,
-            discovery::display_path(&location.path)
+            crate::output::path(&location.path)
         );
         let files = list_recognized_files(&location.path)?;
         if files.is_empty() {
@@ -160,108 +172,121 @@ fn validate(path: &Path, game_dir: Option<&Path>, steam_root: Option<&Path>) -> 
     } else if path.is_file() {
         vec![path.to_path_buf()]
     } else {
-        bail!(
-            "path does not exist or is not a regular file/directory: {}",
-            path.display()
-        );
+        bail!("validation requires a regular save file or directory");
     };
     if files.is_empty() {
-        bail!("no recognized save files found at {}", path.display());
+        bail!("no recognized save files found");
     }
-
-    let parsed: Vec<(PathBuf, Option<SaveContainer>)> = files
-        .iter()
-        .map(|file| {
-            if file.file_name().is_some_and(|name| name == "meadow.json") {
-                return Ok((file.clone(), None));
-            }
-            if file
-                .file_name()
-                .is_some_and(|name| name == "localoptions.txt")
-            {
-                return Ok((file.clone(), None));
-            }
-            Ok((file.clone(), Some(container::parse_path(file)?)))
-        })
-        .collect::<Result<_>>()?;
-
-    let needs_checksum = parsed.iter().any(|(file, container)| {
-        container.as_ref().is_some_and(|container| {
-            container
-                .entries
-                .iter()
-                .any(|entry| has_checksum_prefix(&entry.payload))
-                || checksum_expected(file)
-        })
-    });
-    let salt = if needs_checksum {
+    let salt = if files.iter().any(|file| checksum_expected(file)) {
         Some(load_checksum_salt(game_dir, steam_root)?)
     } else {
         None
     };
-
-    let mut failures = 0usize;
-    for (file, container) in parsed {
-        let name = file.file_name().unwrap_or_default().to_string_lossy();
-        if name == "meadow.json" {
-            let bytes = fs::read(&file)?;
-            match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                Ok(_) => println!("[PASS] {name}: valid JSON"),
-                Err(error) => {
-                    failures += 1;
-                    println!("[FAIL] {name}: invalid JSON ({error})");
-                }
-            }
-            continue;
-        }
-        if name == "localoptions.txt" {
-            println!("[PASS] {name}: readable text file (opaque)");
-            continue;
-        }
-
-        let container = container.expect("non-opaque files were parsed");
-        let mut checksums = 0usize;
-        let mut file_failed = false;
-        for entry in &container.entries {
-            if has_checksum_prefix(&entry.payload) {
-                checksums += 1;
-                let valid = verify_payload(
-                    &entry.payload,
-                    salt.as_deref()
-                        .expect("salt loaded for checksummed payload"),
-                )?;
-                if !valid {
-                    file_failed = true;
-                    println!("[FAIL] {name}/{}: checksum mismatch", entry.key);
-                }
-            } else if checksum_expected(&file) {
-                file_failed = true;
+    let mut failures = 0;
+    for file in files {
+        let name = file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let label = if discovery::recognized_save_files().contains(&name) {
+            name
+        } else {
+            "unrecognized file"
+        };
+        match validate_file(&file, salt.as_deref()) {
+            Ok(summary) => println!("[PASS] {label}: {summary}"),
+            Err(error) => {
+                failures += 1;
                 println!(
-                    "[FAIL] {name}/{}: expected checksum prefix is missing",
-                    entry.key
+                    "[FAIL] {label}: {}",
+                    crate::output::terminal(&format!("{error:#}"))
                 );
             }
         }
-        if file_failed {
-            failures += 1;
-        } else if checksums > 0 {
-            println!(
-                "[PASS] {name}: valid XML container, {} record(s), {} checksum(s) verified",
-                container.entries.len(),
-                checksums
-            );
-        } else {
-            println!(
-                "[PASS] {name}: valid XML container, {} record(s), structural validation only",
-                container.entries.len()
-            );
-        }
     }
-
     if failures > 0 {
         bail!("{failures} file(s) failed validation");
     }
     Ok(())
+}
+
+fn require_primary<'a>(container: &'a SaveContainer, key: &str) -> Result<&'a str> {
+    container
+        .get(key)
+        .filter(|value| !value.trim().is_empty())
+        .context("required primary record is missing or empty")
+}
+
+fn validate_file(file: &Path, salt: Option<&str>) -> Result<String> {
+    let name = file
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if !discovery::recognized_save_files().contains(&name) {
+        bail!("unsupported filename; use a recognized Rain World save filename");
+    }
+    if name == "meadow.json" {
+        let bytes = fs::read(file).context("reading Meadow JSON")?;
+        serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid Meadow JSON"))?;
+        return Ok("valid JSON syntax only".to_owned());
+    }
+    if name == "localoptions.txt" {
+        let text = fs::read_to_string(file).context("reading UTF-8 local options")?;
+        if text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            bail!("local options contains non-text control characters");
+        }
+        return Ok("readable UTF-8 text (content not interpreted)".to_owned());
+    }
+    let container = container::parse_path(file)?;
+    if checksum_expected(file) {
+        require_primary(&container, "save")?;
+        let salt = salt.context("game checksum salt required")?;
+        for (index, entry) in container.entries.iter().enumerate() {
+            if !has_checksum_prefix(&entry.payload)
+                || (entry.key != "save__Backup" && entry.payload[32..].trim().is_empty())
+            {
+                bail!("record {index}: missing checksum or empty payload");
+            }
+            if !verify_payload(&entry.payload, salt)? {
+                bail!("record {index}: checksum mismatch");
+            }
+        }
+        return Ok(format!(
+            "supported Hashtable, {} record(s), {} checksum(s) verified; game semantics unverified",
+            container.entries.len(),
+            container.entries.len()
+        ));
+    }
+    if matches!(name, "expCore1" | "expCore2" | "expCore3") {
+        let payload = require_primary(&container, "core")?;
+        if container.entries.len() != 1 {
+            bail!("unsupported extra Expedition core records");
+        }
+        let core = ExpeditionCore::parse(payload);
+        if !core.well_formed
+            || !core
+                .fields
+                .get("SLOT")
+                .is_some_and(|value| value.parse::<i32>().is_ok())
+            || !["LEVEL", "POINTS", "TOTALPOINTS"].iter().all(|key| {
+                core.fields
+                    .get(*key)
+                    .is_some_and(|value| value.parse::<u64>().is_ok())
+            })
+        {
+            bail!("invalid or unsupported Expedition core structure");
+        }
+        return Ok(
+            "supported Expedition core structure only; no checksum or game-semantic verification"
+                .to_owned(),
+        );
+    }
+    require_primary(&container, "options")?;
+    Ok("supported options Hashtable structure only".to_owned())
 }
 
 fn checksum_expected(path: &Path) -> bool {
@@ -284,7 +309,7 @@ fn load_checksum_salt(game_dir: Option<&Path>, steam_root: Option<&Path>) -> Res
     let mut salts = BTreeSet::new();
     for assembly in assemblies {
         let bytes = fs::read(&assembly)
-            .with_context(|| format!("reading game assembly {}", assembly.display()))?;
+            .with_context(|| format!("reading game assembly {}", crate::output::path(&assembly)))?;
         salts.insert(checksum::extract_checksum_salt(&bytes)?);
     }
     if salts.len() != 1 {
@@ -297,17 +322,27 @@ fn load_checksum_salt(game_dir: Option<&Path>, steam_root: Option<&Path>) -> Res
 
 fn inspect_campaign(file: &Path) -> Result<()> {
     let parsed = container::parse_path(file)?;
-    for entry in parsed.entries {
+    require_primary(&parsed, "save")?;
+    println!("Exploratory inspection — unverified payload integrity and game semantics.");
+    for (index, entry) in parsed.entries.iter().enumerate() {
+        println!("Record {index}: {}", crate::output::record(&entry.key));
+        if !matches!(entry.key.as_str(), "save" | "save__Backup") {
+            println!("  unknown record; contents omitted");
+            continue;
+        }
         let record = campaign::parse_record(&entry.payload);
-        println!("Record: {}", entry.key);
         if record.sections.is_empty() {
             println!("  no recognized campaign sections");
             continue;
         }
-        for section in record.sections {
-            println!("  {} ({} field(s))", section.name, section.fields.len());
-            for field in section.fields.keys() {
-                println!("    {field}");
+        for (section_index, section) in record.sections.iter().enumerate() {
+            println!(
+                "  Section {section_index}: {} ({} field(s))",
+                crate::output::section(&section.name),
+                section.fields.len()
+            );
+            for (field_index, field) in section.fields.keys().enumerate() {
+                println!("    Field {field_index}: {}", crate::output::field(field));
             }
         }
     }
@@ -316,65 +351,92 @@ fn inspect_campaign(file: &Path) -> Result<()> {
 
 fn inspect_expedition(file: &Path) -> Result<()> {
     let parsed = container::parse_path(file)?;
-    let mut found = false;
-    for entry in parsed.entries {
-        if !entry.payload.contains("<expC>") {
-            continue;
-        }
-        found = true;
-        let core = ExpeditionCore::parse(&entry.payload);
-        println!("Record: {}", entry.key);
-        for key in [
-            "SLUG",
-            "LEVEL",
-            "POINTS",
-            "TOTALPOINTS",
-            "PERKLIMIT",
-            "TOTALCHALLENGES",
-            "TOTALHIDDENCHALLENGES",
-            "WINS",
-        ] {
-            if let Some(value) = core.fields.get(key) {
-                println!("  {key}: {value}");
+    let payload = require_primary(&parsed, "core")?;
+    if !payload.contains("<expC>") {
+        bail!("no recognized Expedition core delimiters");
+    }
+    let core = ExpeditionCore::parse(payload);
+    println!("Exploratory inspection — unverified payload integrity and game semantics.");
+    if !core.well_formed {
+        println!(
+            "Warning: duplicate scalar or malformed block markers; interpretation incomplete."
+        );
+    }
+    println!("Record: core");
+    if let Some(slot) = core
+        .fields
+        .get("SLOT")
+        .and_then(|value| value.parse::<i32>().ok())
+    {
+        println!("  SLOT: {slot}");
+    }
+    for key in [
+        "LEVEL",
+        "POINTS",
+        "TOTALPOINTS",
+        "PERKLIMIT",
+        "TOTALCHALLENGES",
+        "TOTALHIDDENCHALLENGES",
+        "WINS",
+    ] {
+        if let Some(value) = core.fields.get(key) {
+            if let Ok(number) = value.parse::<u64>() {
+                println!("  {key}: {number}");
+            } else {
+                println!("  {key}: unrecognized numeric value (omitted)");
             }
         }
-        for (key, value) in &core.fields {
-            if ![
-                "SLUG",
-                "LEVEL",
-                "POINTS",
-                "TOTALPOINTS",
-                "PERKLIMIT",
-                "TOTALCHALLENGES",
-                "TOTALHIDDENCHALLENGES",
-                "WINS",
-            ]
-            .contains(&key.as_str())
-            {
-                println!("  {key}: {value}");
-            }
-        }
-        for (name, items) in &core.blocks {
-            println!("  [{name}]: {} item(s)", items.len());
-        }
-        if !core.unknown.is_empty() {
-            println!("  unknown entries: {}", core.unknown.len());
+    }
+    if let Some(value) = core.fields.get("SLUG") {
+        if matches!(
+            value.as_str(),
+            "White"
+                | "Yellow"
+                | "Red"
+                | "Gourmand"
+                | "Artificer"
+                | "Rivulet"
+                | "Spear"
+                | "Saint"
+                | "Sofanthiel"
+                | "Watcher"
+        ) {
+            println!("  SLUG: {value}");
+        } else {
+            println!("  SLUG: unrecognized value (omitted)");
         }
     }
-    if !found {
-        bail!("no Expedition core payload found in {}", file.display());
+    for (index, (name, items)) in core.blocks.iter().enumerate() {
+        println!(
+            "  Block {index}: {} ({} item(s))",
+            crate::output::block(name),
+            items.len()
+        );
     }
+    println!(
+        "  Scalar keys: {}; unparsed entries: {}",
+        core.fields.len(),
+        core.unknown.len()
+    );
     Ok(())
 }
 
 fn compare(before: &Path, after: &Path) -> Result<()> {
     let result = compare::compare_paths(before, after)?;
     if result.identical {
-        println!("Files are byte-identical.");
+        println!("Files are byte-identical (integrity not verified).");
         return Ok(());
     }
+    if !result.changed_fields.is_empty()
+        || !result.added_fields.is_empty()
+        || !result.removed_fields.is_empty()
+    {
+        println!(
+            "Field paths are exploratory hints; game semantics and integrity are not verified."
+        );
+    }
     for record in result.changed_records {
-        println!("Changed record: {record}");
+        println!("Changed record: {record} (decoded payload differs; semantics unverified)");
     }
     for field in result.changed_fields {
         println!("Changed field: {field}");
@@ -385,8 +447,19 @@ fn compare(before: &Path, after: &Path) -> Result<()> {
     for field in result.removed_fields {
         println!("Removed field: {field}");
     }
+    for record in result.integrity_prefix_changes {
+        println!("Integrity-like prefix changed: {record} (checksum not verified)");
+    }
+    for record in result.uninterpreted_changes {
+        println!("Uninterpreted payload difference: {record}");
+    }
+    if result.container_metadata_changed {
+        println!("Changed Hashtable metadata (not interpreted as progression).");
+    }
     if result.representation_only_changed {
-        println!("Container bytes changed, but parsed records and fields are equivalent.");
+        println!(
+            "Container bytes changed; decoded record contents and supported metadata match. Integrity not verified."
+        );
     }
     Ok(())
 }

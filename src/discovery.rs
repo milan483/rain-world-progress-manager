@@ -92,7 +92,7 @@ pub fn find_assembly(game_directory: &Path) -> Result<PathBuf> {
     }
     bail!(
         "Assembly-CSharp.dll not found under game directory {}",
-        game_directory.display()
+        crate::output::path(game_directory)
     )
 }
 
@@ -112,7 +112,10 @@ pub fn find_assemblies(steam_root: Option<&Path>) -> Result<Vec<PathBuf>> {
 fn discover_steam_roots(explicit: Option<&Path>) -> Result<Vec<PathBuf>> {
     let candidates = if let Some(path) = explicit {
         if !path.is_dir() {
-            bail!("Steam root is not a directory: {}", path.display());
+            bail!(
+                "Steam root is not a directory: {}",
+                crate::output::path(path)
+            );
         }
         vec![path.to_path_buf()]
     } else {
@@ -201,15 +204,20 @@ pub fn list_recognized_files(root: &Path) -> Result<Vec<PathBuf>> {
         match fs::symlink_metadata(&path) {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() {
-                    bail!("refusing to follow save-file symlink: {}", path.display());
+                    bail!(
+                        "refusing to follow save-file symlink: {}",
+                        crate::output::path(&path)
+                    );
                 }
-                if metadata.is_file() {
-                    files.push(path);
+                if !metadata.is_file() {
+                    bail!("recognized save name is not a regular file");
                 }
+                files.push(path);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                return Err(error).with_context(|| format!("checking {}", path.display()));
+                return Err(error)
+                    .with_context(|| format!("checking {}", crate::output::path(&path)));
             }
         }
     }

@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 
 use sha2::{Digest, Sha256};
 
@@ -16,7 +15,7 @@ pub struct CampaignSection {
     pub name: String,
     /// Last value per key, retained for the existing inspection interface.
     pub fields: BTreeMap<String, String>,
-    /// Complete ordered sequence used by comparisons to retain duplicates and opaque data.
+    /// Ordered interpreted items for comparison hints; exact payloads are compared separately.
     pub items: Vec<CampaignItem>,
 }
 
@@ -108,13 +107,13 @@ fn strip_section_hash(header: &str) -> &str {
     }
 }
 
-/// Returns stable comparison paths mapped to fingerprints, never raw field or opaque values.
+/// Returns redacted comparison hints mapped to fingerprints, never raw field or opaque values.
 pub fn flattened(record: &CampaignRecord) -> BTreeMap<String, String> {
     let mut result = BTreeMap::new();
     for (section_index, section) in record.sections.iter().enumerate() {
         let prefix = format!(
             "section/{section_index}/{}",
-            escape_path_segment(&section.name)
+            crate::output::section(&section.name)
         );
 
         if section.items.is_empty() {
@@ -127,9 +126,9 @@ pub fn flattened(record: &CampaignRecord) -> BTreeMap<String, String> {
                     result.insert(
                         format!(
                             "{prefix}/item/{item_index}/field/{}",
-                            escape_path_segment(key)
+                            crate::output::field(key)
                         ),
-                        fingerprint(value),
+                        field_fingerprint(key, value),
                     );
                 }
                 CampaignItem::Opaque(value) => {
@@ -144,17 +143,12 @@ pub fn flattened(record: &CampaignRecord) -> BTreeMap<String, String> {
     result
 }
 
-fn escape_path_segment(value: &str) -> String {
-    let mut escaped = String::new();
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b' ' => {
-                escaped.push(byte as char);
-            }
-            _ => write!(&mut escaped, "%{byte:02X}").expect("writing to String"),
-        }
-    }
-    escaped
+fn field_fingerprint(key: &str, value: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update((key.len() as u64).to_le_bytes());
+    digest.update(key.as_bytes());
+    digest.update(value.as_bytes());
+    format!("{:x}", digest.finalize())
 }
 
 fn fingerprint(value: &str) -> String {
@@ -198,7 +192,7 @@ mod tests {
             vec![CampaignItem::Opaque("opaque".to_owned())]
         );
         let flattened = flattened(&record);
-        assert!(flattened.contains_key("section/0/MAP_Unknown/item/0/opaque"));
+        assert!(flattened.contains_key("section/0/unknown/item/0/opaque"));
         assert!(!flattened.values().any(|value| value == "opaque"));
     }
 
@@ -232,8 +226,8 @@ mod tests {
     fn flattened_paths_distinguish_repeated_section_names() {
         let record = parse_record("<progDivA>MAP<progDivB>first<progDivA>MAP<progDivB>second");
         let flattened = flattened(&record);
-        assert!(flattened.contains_key("section/0/MAP/item/0/opaque"));
-        assert!(flattened.contains_key("section/1/MAP/item/0/opaque"));
+        assert!(flattened.contains_key("section/0/unknown/item/0/opaque"));
+        assert!(flattened.contains_key("section/1/unknown/item/0/opaque"));
         assert_eq!(flattened.len(), 2);
         assert!(
             !flattened
@@ -246,14 +240,14 @@ mod tests {
     fn preserves_sections_with_missing_names() {
         let record = parse_record("<progDivA><progDivB>unmapped-body");
         assert_eq!(record.sections.len(), 1);
-        assert!(flattened(&record).contains_key("section/0//item/0/opaque"));
+        assert!(flattened(&record).contains_key("section/0/unknown/item/0/opaque"));
     }
 
     #[test]
     fn malformed_sections_without_body_delimiters_do_not_expose_their_content() {
         let record = parse_record("<progDivA>unparsed private payload");
         let flattened = flattened(&record);
-        assert!(flattened.contains_key("section/0//item/0/opaque"));
+        assert!(flattened.contains_key("section/0/unknown/item/0/opaque"));
         assert!(!flattened.keys().any(|key| key.contains("private payload")));
         assert!(
             !flattened
@@ -263,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn escapes_untrusted_section_names_in_comparison_paths() {
+    fn redacts_untrusted_section_names_in_comparison_paths() {
         let unsafe_name = format!("MAP/UNSAFE{}NAME", '\n');
         let payload = format!("<progDivA>{unsafe_name}<progDivB>opaque");
         let record = parse_record(&payload);
@@ -276,7 +270,7 @@ mod tests {
         assert!(
             flattened
                 .keys()
-                .any(|key| key.contains("MAP%2FUNSAFE%0ANAME"))
+                .any(|key| key == "section/0/unknown/item/0/opaque")
         );
     }
 }

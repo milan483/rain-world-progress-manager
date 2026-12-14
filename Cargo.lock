@@ -281,6 +281,7 @@ dependencies = [
  "clap",
  "md-5",
  "roxmltree",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

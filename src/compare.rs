@@ -13,14 +13,17 @@ pub struct Comparison {
     pub identical: bool,
     pub representation_only_changed: bool,
     pub changed_records: Vec<String>,
+    pub integrity_prefix_changes: Vec<String>,
+    pub uninterpreted_changes: Vec<String>,
+    pub container_metadata_changed: bool,
     pub changed_fields: Vec<String>,
     pub added_fields: Vec<String>,
     pub removed_fields: Vec<String>,
 }
 
 pub fn compare_paths(before: &Path, after: &Path) -> Result<Comparison> {
-    let before_bytes = fs::read(before).with_context(|| format!("reading {}", before.display()))?;
-    let after_bytes = fs::read(after).with_context(|| format!("reading {}", after.display()))?;
+    let before_bytes = fs::read(before).context("reading before file")?;
+    let after_bytes = fs::read(after).context("reading after file")?;
 
     if before_bytes == after_bytes {
         return Ok(Comparison {
@@ -29,10 +32,8 @@ pub fn compare_paths(before: &Path, after: &Path) -> Result<Comparison> {
         });
     }
 
-    let before_container =
-        parse_bytes(&before_bytes).with_context(|| format!("parsing {}", before.display()))?;
-    let after_container =
-        parse_bytes(&after_bytes).with_context(|| format!("parsing {}", after.display()))?;
+    let before_container = parse_bytes(&before_bytes).context("parsing before file")?;
+    let after_container = parse_bytes(&after_bytes).context("parsing after file")?;
 
     let before_entries: BTreeMap<_, _> = before_container
         .entries
@@ -51,21 +52,40 @@ pub fn compare_paths(before: &Path, after: &Path) -> Result<Comparison> {
         .copied()
         .collect();
 
-    let mut comparison = Comparison::default();
-    for key in keys {
+    let mut comparison = Comparison {
+        container_metadata_changed: before_container.metadata != after_container.metadata,
+        ..Comparison::default()
+    };
+    for (index, key) in keys.into_iter().enumerate() {
+        let known = crate::output::record(key);
+        let label = if known == "unknown" {
+            format!("unknown-record-{index}")
+        } else {
+            known.to_owned()
+        };
         match (before_entries.get(key), after_entries.get(key)) {
             (Some(left), Some(right)) if left == right => {}
             (Some(left), Some(right)) => {
+                // Exact decoded payload equality, not a lossy projection, is the authority.
+                comparison.changed_records.push(label.clone());
+                if matches!(key, "save" | "save__Backup")
+                    && crate::save::checksum::has_checksum_prefix(left)
+                    && crate::save::checksum::has_checksum_prefix(right)
+                    && left[32..] == right[32..]
+                {
+                    comparison.integrity_prefix_changes.push(label);
+                    continue;
+                }
                 let left_fields = flatten_payload(left);
                 let right_fields = flatten_payload(right);
-                if left_fields.is_empty() && right_fields.is_empty() {
-                    comparison.changed_records.push(key.to_owned());
+                if left_fields == right_fields {
+                    comparison.uninterpreted_changes.push(label);
                 } else {
-                    append_map_diff(key, &left_fields, &right_fields, &mut comparison);
+                    append_map_diff(&label, &left_fields, &right_fields, &mut comparison);
                 }
             }
-            (Some(_), None) => comparison.removed_fields.push(format!("record/{key}")),
-            (None, Some(_)) => comparison.added_fields.push(format!("record/{key}")),
+            (Some(_), None) => comparison.removed_fields.push(format!("record/{label}")),
+            (None, Some(_)) => comparison.added_fields.push(format!("record/{label}")),
             (None, None) => unreachable!("key came from one of the entry maps"),
         }
     }
@@ -75,9 +95,9 @@ pub fn compare_paths(before: &Path, after: &Path) -> Result<Comparison> {
     comparison.added_fields.sort();
     comparison.removed_fields.sort();
     comparison.representation_only_changed = comparison.changed_records.is_empty()
-        && comparison.changed_fields.is_empty()
         && comparison.added_fields.is_empty()
-        && comparison.removed_fields.is_empty();
+        && comparison.removed_fields.is_empty()
+        && !comparison.container_metadata_changed;
     Ok(comparison)
 }
 
@@ -114,14 +134,7 @@ mod tests {
     use super::*;
 
     fn wrap(payload: &str) -> Vec<u8> {
-        let escaped = payload
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
-        format!(
-            r#"<Hashtable xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema"><Keys><anyType xsi:type="xsd:string">core</anyType></Keys><Values><anyType xsi:type="xsd:string">{escaped}</anyType></Values></Hashtable>"#
-        )
-        .into_bytes()
+        crate::save::container::test_container(&[("core", payload)])
     }
 
     #[test]
@@ -133,7 +146,7 @@ mod tests {
         fs::write(&after, wrap("LEVEL:2<expC>POINTS:0")).unwrap();
 
         let diff = compare_paths(&before, &after).unwrap();
-        assert_eq!(diff.changed_fields, vec!["core/LEVEL"]);
+        assert_eq!(diff.changed_fields, vec!["core/token/0/field/LEVEL"]);
         assert!(diff.added_fields.is_empty());
         assert!(diff.removed_fields.is_empty());
     }
@@ -145,10 +158,7 @@ mod tests {
         let after = temp.path().join("after");
         let bytes = wrap("LEVEL:1<expC>POINTS:0");
         let mut formatted = bytes.clone();
-        formatted.splice(
-            formatted.len() - 12..formatted.len() - 12,
-            b"\n  ".iter().copied(),
-        );
+        formatted.splice(0..0, b"\n  ".iter().copied());
         fs::write(&before, bytes).unwrap();
         fs::write(&after, formatted).unwrap();
 
@@ -179,9 +189,10 @@ mod tests {
         let diff = compare_paths(&before, &after).unwrap();
         assert_eq!(
             diff.changed_fields,
-            vec!["core/section/0/MAP_Unknown/item/0/opaque"]
+            vec!["core/section/0/unknown/item/0/opaque"]
         );
         assert!(!diff.representation_only_changed);
+        assert_eq!(diff.changed_records, vec!["core"]);
         assert!(!format!("{diff:?}").contains("alpha"));
         assert!(!format!("{diff:?}").contains("beta"));
     }
@@ -205,9 +216,10 @@ mod tests {
         let diff = compare_paths(&before, &after).unwrap();
         assert_eq!(
             diff.changed_fields,
-            vec!["core/section/0/KNOWN/item/1/opaque"]
+            vec!["core/section/0/unknown/item/1/opaque"]
         );
         assert!(!diff.representation_only_changed);
+        assert_eq!(diff.changed_records, vec!["core"]);
     }
 
     #[test]
@@ -219,9 +231,9 @@ mod tests {
         );
         let flattened = campaign::flattened(&campaign::parse_record(payload));
 
-        assert!(flattened.contains_key("section/0/MAP/item/0/field/FLAG"));
-        assert!(flattened.contains_key("section/0/MAP/item/1/field/FLAG"));
-        assert!(flattened.contains_key("section/1/MAP/item/0/opaque"));
+        assert!(flattened.contains_key("section/0/unknown/item/0/field/unknown"));
+        assert!(flattened.contains_key("section/0/unknown/item/1/field/unknown"));
+        assert!(flattened.contains_key("section/1/unknown/item/0/opaque"));
         assert!(
             !flattened.values().any(|value| {
                 value == "first" || value == "second" || value == "unparsed-section"
@@ -264,7 +276,7 @@ mod tests {
         let diff = compare_paths(&before, &after).unwrap();
         assert_eq!(
             diff.changed_fields,
-            vec!["core/section/0/KNOWN/item/0/field/FLAG"]
+            vec!["core/section/0/unknown/item/0/field/unknown"]
         );
         assert!(!format!("{diff:?}").contains("old-first"));
         assert!(!format!("{diff:?}").contains("new-first"));
@@ -278,15 +290,19 @@ mod tests {
         let after = temp.path().join("after");
         fs::write(
             &before,
-            wrap("<progDivA>KNOWN<progDivB><mpdA>FLAG<mpdB>one"),
+            wrap("<progDivA>MISCPROG<progDivB><mpdA>KARMA<mpdB>one"),
         )
         .unwrap();
-        fs::write(&after, wrap("<progDivA>KNOWN<progDivB><mpdA>FLAG<mpdB>two")).unwrap();
+        fs::write(
+            &after,
+            wrap("<progDivA>MISCPROG<progDivB><mpdA>KARMA<mpdB>two"),
+        )
+        .unwrap();
 
         let diff = compare_paths(&before, &after).unwrap();
         assert_eq!(
             diff.changed_fields,
-            vec!["core/section/0/KNOWN/item/0/field/FLAG"]
+            vec!["core/section/0/MISCPROG/item/0/field/KARMA"]
         );
         assert!(!format!("{diff:?}").contains("one"));
         assert!(!format!("{diff:?}").contains("two"));

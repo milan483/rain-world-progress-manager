@@ -40,3 +40,9 @@ jobs:
 
       - name: Build release binary
         run: cargo +stable build --locked --release
+
+      - name: Install declared minimum Rust toolchain
+        run: rustup toolchain install 1.85.0 --profile minimal
+
+      - name: Test declared minimum Rust version
+        run: cargo +1.85.0 test --locked --all-targets --all-features
